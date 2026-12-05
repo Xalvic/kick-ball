@@ -1,0 +1,517 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Kick Ball</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #07080b;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+  #stage {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  #stage canvas {
+    display: block;
+    touch-action: none;
+    image-rendering: pixelated;
+  }
+  #fallback {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    box-sizing: border-box;
+  }
+  #fallback[hidden] { display: none; }
+  #fallback .box {
+    max-width: 320px;
+    padding: 20px 24px;
+    background: #14595c;
+    color: #d8dde0;
+    font: bold 14px/1.6 "Courier New", ui-monospace, monospace;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+    text-align: center;
+    border: 4px solid #d8dde0;
+    box-shadow: 0 0 0 4px #0b0d12, 8px 8px 0 4px #3a0f14;
+    image-rendering: pixelated;
+  }
+  #fallback .title {
+    display: block;
+    margin-bottom: 10px;
+    color: #e0b84a;
+    font-size: 22px;
+  }
+  #fallback .blink { animation: blink 1s steps(2, start) infinite; }
+  @keyframes blink { to { visibility: hidden; } }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="fallback" hidden>
+  <div class="box">
+    <span class="title">KICK BALL</span>
+    <span class="msg">NO WEBGL FOUND.</span><br>
+    THIS GAME NEEDS WEBGL.<br>
+    TRY ANOTHER BROWSER<span class="blink">_</span>
+  </div>
+</div>
+
+<script type="module">
+// Pinned OGL version. Listed as the snippet dependency.
+const OGL_URL = 'https://cdn.jsdelivr.net/npm/ogl@1.0.11/src/index.js';
+
+// ---------------------------------------------------------------------------
+// Room layout (metres). x = across, y = up, z = depth (camera at +z, room goes to -z).
+// ---------------------------------------------------------------------------
+const ROOM = {
+  halfW: 2.0,            // room is 4 m wide
+  front: 1.0,            // z of the floor front edge (the lip)
+  back: -11.0,           // z of the back wall: 12 m deep = 3x the width
+  ceil: 4.0,             // ceiling height (flat)
+  slopeDeg: 3.0,         // floor rises toward the back, so the ball rolls back
+  apron: 3.4,            // floor and walls continue behind the lip to here
+  lipDepth: 0.14,        // lip size, front edge of the floor
+  lipHeight: 0.12,
+};
+ROOM.slope = Math.tan(ROOM.slopeDeg * Math.PI / 180);
+const floorY = (z) => (z >= ROOM.front ? 0 : ROOM.slope * (ROOM.front - z));
+
+const CAMERA = {
+  pos: [0, 3.05, 3.0],   // high, above head height, behind the lip
+  look: [0, 0.35, -6.0], // tilted down the room
+  fitMargin: 1.04,       // a little floor margin at the sides
+  lipScreenY: -0.7,      // tall screens: lip stays this low (NDC, -1 = bottom)
+};
+
+const PIXEL_H = 240;            // low-res buffer height
+const ASPECT_MIN = 0.42;        // taller screens get bars top and bottom
+const ASPECT_MAX = 0.9;         // wider screens get a dark frame at the sides
+
+// Limited palette. Post shader snaps every pixel to one of these.
+const PALETTE = [
+  '#07080b', '#141821', '#232934',            // darks
+  '#0b3436', '#11595a', '#1c8079', '#38a898', // teal floor
+  '#30343c', '#4a4f59', '#6e737d', '#9a9ea8', // grey metal
+  '#3a0f14', '#611a20', '#8e2b2b',            // dark red back wall
+  '#d8dde0', '#e0b84a',                       // paint white, hazard yellow
+];
+
+const stage = document.getElementById('stage');
+
+function showFallback(msg) {
+  stage.remove();
+  const fb = document.getElementById('fallback');
+  if (msg) fb.querySelector('.msg').textContent = msg;
+  fb.hidden = false;
+}
+
+function hasWebGL() {
+  if (new URLSearchParams(location.search).has('nogl')) return false; // test switch
+  try {
+    const c = document.createElement('canvas');
+    return !!(window.WebGLRenderingContext && (c.getContext('webgl2') || c.getContext('webgl')));
+  } catch (e) {
+    return false;
+  }
+}
+
+if (!hasWebGL()) {
+  showFallback();
+} else {
+  import(OGL_URL)
+    .then(start)
+    .catch((err) => {
+      console.error(err);
+      showFallback('COULD NOT LOAD THE 3D ENGINE.');
+    });
+}
+
+// ---------------------------------------------------------------------------
+function start(OGL) {
+  const { Renderer, Camera, Transform, Geometry, Program, Mesh, RenderTarget, Triangle, Vec3 } = OGL;
+
+  const renderer = new Renderer({
+    dpr: Math.min(window.devicePixelRatio || 1, 2),
+    antialias: false,
+    alpha: false,
+    powerPreference: 'high-performance',
+  });
+  const gl = renderer.gl;
+  gl.clearColor(0.03, 0.03, 0.045, 1);
+  stage.appendChild(gl.canvas);
+
+  const camera = new Camera(gl, { fov: 60, near: 0.1, far: 40 });
+  camera.position.set(...CAMERA.pos);
+  camera.lookAt(CAMERA.look);
+
+  const scene = new Transform();
+  scene.addChild(buildRoom(gl, OGL));
+
+  // --- Pixel pipeline: scene -> low-res target -> palette + dither -> screen ---
+  let target = null;
+  const post = new Mesh(gl, {
+    geometry: new Triangle(gl),
+    program: new Program(gl, {
+      vertex: POST_VERT,
+      fragment: postFrag(PALETTE),
+      uniforms: {
+        tMap: { value: null },
+        uRes: { value: [1, 1] },
+        uDither: { value: 0.085 },
+      },
+      depthTest: false,
+      depthWrite: false,
+    }),
+  });
+
+  function layout() {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const aspect = Math.min(ASPECT_MAX, Math.max(ASPECT_MIN, vw / vh));
+
+    // Biggest box with this aspect that fits the window.
+    let w = vw;
+    let h = vw / aspect;
+    if (h > vh) { h = vh; w = vh * aspect; }
+    w = Math.floor(w);
+    h = Math.floor(h);
+    renderer.setSize(w, h);
+
+    const lowW = Math.max(1, Math.round(PIXEL_H * aspect));
+    if (!target || target.width !== lowW) {
+      target = new RenderTarget(gl, {
+        width: lowW,
+        height: PIXEL_H,
+        minFilter: gl.NEAREST,
+        magFilter: gl.NEAREST,
+        generateMipmaps: false,
+        depth: true,
+      });
+    }
+    post.program.uniforms.tMap.value = target.texture;
+    post.program.uniforms.uRes.value = [lowW, PIXEL_H];
+
+    fitCamera(aspect);
+  }
+
+  // The room width always fits: set the horizontal FOV so both floor corners
+  // at the lip are on screen. The vertical FOV follows from the aspect, so
+  // tall screens show more floor and ceiling.
+  function fitCamera(aspect) {
+    camera.updateMatrixWorld();
+    let tanH = 0;
+    for (const sx of [-1, 1]) {
+      const p = new Vec3(sx * ROOM.halfW, 0, ROOM.front).applyMatrix4(camera.viewMatrix);
+      tanH = Math.max(tanH, Math.abs(p.x / p.z));
+    }
+    tanH *= CAMERA.fitMargin;
+    const tanV = tanH / aspect;
+    const fov = 2 * Math.atan(tanV) * 180 / Math.PI;
+    camera.perspective({ fov, aspect });
+
+    // Lens shift: on tall screens, keep the lip near the bottom edge, so the
+    // extra height shows the room and not the empty apron behind the lip.
+    const lip = new Vec3(0, ROOM.lipHeight, ROOM.front).applyMatrix4(camera.viewMatrix);
+    const lipNdcY = (lip.y / -lip.z) / tanV;
+    const shift = Math.min(0, CAMERA.lipScreenY - lipNdcY);
+    camera.projectionMatrix[9] -= shift; // clip.y += shift * clip.w (w = -z)
+  }
+
+  window.addEventListener('resize', layout);
+  window.addEventListener('orientationchange', layout);
+  layout();
+
+  function frame() {
+    requestAnimationFrame(frame);
+    renderer.render({ scene, camera, target });
+    renderer.render({ scene: post });
+  }
+  requestAnimationFrame(frame);
+}
+
+// ---------------------------------------------------------------------------
+// Room geometry: one mesh, one shader. Each vertex carries a surface id.
+// ---------------------------------------------------------------------------
+const SURF = { floor: 0, wall: 1, ceil: 2, back: 3, pillar: 4, lip: 5, lamp: 6, beam: 7 };
+
+function buildRoom(gl, OGL) {
+  const { Geometry, Program, Mesh } = OGL;
+  const pos = [];
+  const nrm = [];
+  const ids = [];
+
+  const quad = (a, b, c, d, n, id) => {
+    for (const v of [a, b, c, a, c, d]) {
+      pos.push(...v);
+      nrm.push(...n);
+      ids.push(id);
+    }
+  };
+
+  const box = (x0, y0, z0, x1, y1, z1, id) => {
+    quad([x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1], [1, 0, 0], id);
+    quad([x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [x0, y0, z0], [-1, 0, 0], id);
+    quad([x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [0, 1, 0], id);
+    quad([x0, y0, z1], [x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [0, -1, 0], id);
+    quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0, 0, 1], id);
+    quad([x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [0, 0, -1], id);
+  };
+
+  const { halfW: hw, front: F, back: B, ceil: C, apron: A } = ROOM;
+  const yB = floorY(B);
+
+  // Floor normal for the slope (tilted toward the camera).
+  const fl = Math.hypot(1, ROOM.slope);
+  const floorN = [0, 1 / fl, ROOM.slope / fl];
+
+  // Sloped floor, then the flat apron behind the lip.
+  quad([-hw, yB, B], [-hw, 0, F], [hw, 0, F], [hw, yB, B], floorN, SURF.floor);
+  quad([-hw, 0, F], [-hw, 0, A], [hw, 0, A], [hw, 0, F], [0, 1, 0], SURF.floor);
+
+  // Side walls (bottom edge follows the floor).
+  quad([hw, yB, B], [hw, C, B], [hw, C, F], [hw, 0, F], [-1, 0, 0], SURF.wall);
+  quad([hw, 0, F], [hw, C, F], [hw, C, A], [hw, 0, A], [-1, 0, 0], SURF.wall);
+  quad([-hw, 0, F], [-hw, C, F], [-hw, C, B], [-hw, yB, B], [1, 0, 0], SURF.wall);
+  quad([-hw, 0, A], [-hw, C, A], [-hw, C, F], [-hw, 0, F], [1, 0, 0], SURF.wall);
+
+  // Ceiling and back wall.
+  quad([-hw, C, B], [hw, C, B], [hw, C, A], [-hw, C, A], [0, -1, 0], SURF.ceil);
+  quad([-hw, yB, B], [hw, yB, B], [hw, C, B], [-hw, C, B], [0, 0, 1], SURF.back);
+
+  // Lip at the front edge of the floor.
+  box(-hw, -0.05, F - ROOM.lipDepth, hw, ROOM.lipHeight, F, SURF.lip);
+
+  // Side pillars, with a ceiling beam over each pair.
+  const pw = 0.14;   // pillar depth from the wall
+  const ph = 0.22;   // pillar half length along z
+  for (let z = 2.0; z > B + 0.5; z -= 3.0) {
+    const y0 = floorY(z + ph) - 0.05;
+    box(hw - pw, y0, z - ph, hw, C, z + ph, SURF.pillar);
+    box(-hw, y0, z - ph, -hw + pw, C, z + ph, SURF.pillar);
+    box(-hw, C - 0.22, z - 0.16, hw, C, z + 0.16, SURF.beam);
+  }
+
+  // Ceiling light strips between the beams.
+  for (let z = 0.5; z > B; z -= 3.0) {
+    box(-1.3, C - 0.06, z - 0.1, 1.3, C, z + 0.1, SURF.lamp);
+  }
+
+  const geometry = new Geometry(gl, {
+    position: { size: 3, data: new Float32Array(pos) },
+    normal: { size: 3, data: new Float32Array(nrm) },
+    surf: { size: 1, data: new Float32Array(ids) },
+  });
+
+  const program = new Program(gl, {
+    vertex: ROOM_VERT,
+    fragment: ROOM_FRAG,
+    uniforms: {
+      uSlope: { value: ROOM.slope },
+      uFront: { value: ROOM.front },
+      uBack: { value: ROOM.back },
+      uCeil: { value: ROOM.ceil },
+      uHalfW: { value: ROOM.halfW },
+      uCam: { value: CAMERA.pos },
+    },
+    cullFace: null,
+  });
+
+  return new Mesh(gl, { geometry, program });
+}
+
+// ---------------------------------------------------------------------------
+// Shaders (GLSL ES 1.0, so they run on WebGL 1 and 2).
+// ---------------------------------------------------------------------------
+const ROOM_VERT = /* glsl */ `
+attribute vec3 position;
+attribute vec3 normal;
+attribute float surf;
+uniform mat4 modelViewMatrix;
+uniform mat4 projectionMatrix;
+varying vec3 vPos;
+varying vec3 vNormal;
+varying float vSurf;
+void main() {
+  vPos = position;          // room mesh has no model transform
+  vNormal = normal;
+  vSurf = surf;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}`;
+
+const ROOM_FRAG = /* glsl */ `
+precision highp float;
+varying vec3 vPos;
+varying vec3 vNormal;
+varying float vSurf;
+uniform float uSlope;
+uniform float uFront;
+uniform float uBack;
+uniform float uCeil;
+uniform float uHalfW;
+uniform vec3 uCam;
+
+float floorY(float z) { return z >= uFront ? 0.0 : uSlope * (uFront - z); }
+
+// 1 when v is within w of a multiple of period.
+float grid(float v, float period, float w) {
+  float d = abs(fract(v / period + 0.5) - 0.5) * period;
+  return step(d, w);
+}
+float band(float v, float c, float w) { return step(abs(v - c), w); }
+bool is(float id) { return abs(vSurf - id) < 0.5; }
+
+vec3 floorColor(vec3 p) {
+  vec3 c = vec3(0.11, 0.43, 0.42);
+  // Big tiles, faint seams.
+  float seam = max(grid(p.x, 1.0, 0.012), grid(p.z, 1.0, 0.012));
+  c *= 1.0 - 0.22 * seam;
+  // Painted near zone: box, start spot and arc.
+  float paint = 0.0;
+  paint += band(p.z, -1.6, 0.035) * step(abs(p.x), 1.635);
+  paint += band(abs(p.x), 1.6, 0.035) * step(-1.635, p.z) * step(p.z, uFront - 0.14);
+  float ds = length(p.xz - vec2(0.0, -0.3));
+  paint += step(ds, 0.085);
+  paint += band(ds, 1.95, 0.035) * step(p.z, -1.6);
+  if (p.z > uFront) c *= 0.55;   // apron behind the lip
+  return mix(c, vec3(0.86, 0.88, 0.86), clamp(paint, 0.0, 1.0));
+}
+
+vec3 wallColor(vec3 p) {
+  float yr = p.y - floorY(p.z);
+  vec3 c = vec3(0.38, 0.40, 0.45);
+  if (yr < 1.1) c = vec3(0.30, 0.32, 0.36);           // kick plate
+  float seam = band(yr, 1.1, 0.03) + band(yr, 2.75, 0.02);
+  seam += grid(p.z + 1.0, 1.5, 0.02);                  // vertical seams
+  c *= 1.0 - 0.45 * clamp(seam, 0.0, 1.0);
+  // Rivet dots along the upper seam.
+  float rv = band(yr, 2.6, 0.03) * grid(p.z + 0.25, 0.5, 0.03);
+  c = mix(c, vec3(0.6, 0.62, 0.66), rv);
+  return c;
+}
+
+vec3 backColor(vec3 p) {
+  vec3 c = vec3(0.50, 0.13, 0.13);
+  float yr = p.y - floorY(p.z);
+  float seam = max(grid(p.x, 1.0, 0.025), grid(yr, 1.0, 0.025));
+  c *= 1.0 - 0.4 * seam;
+  float edge = step(uHalfW - abs(p.x), 0.18) + step(yr, 0.18) + step(uCeil - p.y, 0.18);
+  c = mix(c, vec3(0.24, 0.06, 0.08), clamp(edge, 0.0, 1.0));
+  return c;
+}
+
+vec3 pillarColor(vec3 p, vec3 n) {
+  vec3 c = vec3(0.52, 0.54, 0.59);
+  float yr = p.y - floorY(p.z);
+  c *= 1.0 - 0.4 * (band(yr, 0.25, 0.03) + band(yr, uCeil - 0.6, 0.03));
+  // Darker face toward the room, so the pillar edge reads.
+  if (abs(n.x) > 0.5) c *= 0.85;
+  return c;
+}
+
+vec3 lipColor(vec3 p) {
+  // Hazard stripes.
+  float s = step(0.5, fract((p.x + p.y * 0.0) * 2.5));
+  return mix(vec3(0.07, 0.08, 0.1), vec3(0.88, 0.72, 0.29), s);
+}
+
+void main() {
+  vec3 p = vPos;
+  vec3 n = normalize(vNormal);
+
+  if (is(6.0)) { gl_FragColor = vec4(1.0, 0.98, 0.9, 1.0); return; }   // lamp
+
+  vec3 base;
+  if (is(0.0)) base = floorColor(p);
+  else if (is(1.0)) base = wallColor(p);
+  else if (is(2.0)) base = vec3(0.22, 0.24, 0.28) * (1.0 - 0.3 * grid(p.z, 1.5, 0.02));
+  else if (is(3.0)) base = backColor(p);
+  else if (is(4.0)) base = pillarColor(p, n);
+  else if (is(5.0)) base = lipColor(p);
+  else base = vec3(0.30, 0.32, 0.36);                                  // beam
+
+  // Lighting: ambient + the ceiling strips as soft point lights.
+  float light = 0.3;
+  for (int i = 0; i < 4; i++) {
+    vec3 lp = vec3(0.0, uCeil - 0.2, 0.5 - 3.0 * float(i));
+    vec3 L = lp - p;
+    float d2 = dot(L, L);
+    light += max(dot(n, normalize(L)), 0.0) * 1.6 / (1.0 + 0.3 * d2);
+  }
+  // Ceiling glow near each strip.
+  if (is(2.0) || is(7.0)) {
+    float dz = abs(fract((p.z - 0.5) / 3.0 + 0.5) - 0.5) * 3.0;
+    light += 0.9 / (1.0 + 6.0 * dz * dz) * step(abs(p.x), 1.6);
+  }
+
+  vec3 col = base * light;
+
+  // Depth fade into the dark.
+  float dist = length(p - uCam);
+  col = mix(col, vec3(0.05, 0.06, 0.08), smoothstep(6.0, 17.0, dist) * 0.7);
+
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+const POST_VERT = /* glsl */ `
+attribute vec2 position;
+attribute vec2 uv;
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = vec4(position, 0.0, 1.0);
+}`;
+
+// The palette is baked into the shader as constants.
+function postFrag(palette) {
+  const toVec3 = (hex) => {
+    const n = parseInt(hex.slice(1), 16);
+    return `vec3(${((n >> 16) & 255) / 255}, ${((n >> 8) & 255) / 255}, ${(n & 255) / 255})`;
+  };
+  const tests = palette.map((h) => `  pick(c, ${toVec3(h)}, best, bestD);`).join('\n');
+  return /* glsl */ `
+precision highp float;
+varying vec2 vUv;
+uniform sampler2D tMap;
+uniform vec2 uRes;
+uniform float uDither;
+
+// Ordered (Bayer) dither, 4x4.
+float bayer2(vec2 a) { a = floor(a); return fract(dot(a, vec2(0.5, a.y * 0.75))); }
+float bayer4(vec2 a) { return bayer2(0.5 * a) * 0.25 + bayer2(a); }
+
+void pick(vec3 c, vec3 p, inout vec3 best, inout float bestD) {
+  vec3 d = (c - p) * vec3(0.9, 1.2, 1.0);
+  float dd = dot(d, d);
+  if (dd < bestD) { bestD = dd; best = p; }
+}
+
+void main() {
+  // Sample the centre of the low-res pixel (nearest neighbour).
+  vec2 px = floor(vUv * uRes);
+  vec3 c = texture2D(tMap, (px + 0.5) / uRes).rgb;
+  c += (bayer4(px) - 0.5) * uDither;
+  vec3 best = vec3(0.0);
+  float bestD = 1e9;
+${tests}
+  gl_FragColor = vec4(best, 1.0);
+}`;
+}
+</script>
+</body>
+</html>
