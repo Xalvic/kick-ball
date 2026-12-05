@@ -149,7 +149,7 @@ const ROOM = {
   front: 1.0,            // z of the floor front edge (the lip)
   back: -11.0,           // z of the back wall: 12 m deep = 3x the width
   ceil: 4.0,             // ceiling height (flat)
-  slopeDeg: 4.5,         // floor rises toward the back, so the ball rolls back
+  slopeDeg: 8,           // floor rises toward the back, so the ball rolls back
   apron: 3.4,            // floor and walls continue behind the lip to here
   lipDepth: 0.14,        // lip size, front edge of the floor
   lipHeight: 0.12,
@@ -206,6 +206,7 @@ const PHYS = {
   maxSpin: 120,
   stuckTime: 3.0,        // seconds still, outside the near zone, before a respawn
   stuckSpeed: 0.2,
+  returnTime: 4.0,       // seconds from the turn back (ball moves toward the player) to a respawn
 };
 
 // Swipe kick. Swipe speed is in canvas heights per second.
@@ -422,7 +423,6 @@ function start(OGL) {
     if (e.key === 'r' || e.key === 'R') resetBall(ball);
     if (e.key === 't' || e.key === 'T') tuning.toggle();
   });
-  window.kickBall = { ball, PHYS, KICK, ROOM, audio, ballOnScreen: () => swipe.ballOnScreen(), kick: (v, w) => kickBall(ball, v, w), reset: () => resetBall(ball), step: (dt = PHYS.step) => stepBall(ball, dt) };
 
   // --- Loop: fixed physics step, render at the display rate ---
   let last = performance.now();
@@ -941,7 +941,7 @@ function createTuning(ui, setSlopeLive) {
     ['GRAVITY', PHYS, 'gravity', 2, 20, 0.1],
     ['BOUNCE FLOOR', PHYS, 'bounceFloor', 0, 0.95, 0.01],
     ['BOUNCE WALL', PHYS, 'bounceWall', 0, 0.95, 0.01],
-    ['SLOPE DEG', ROOM, 'slopeDeg', 0, 8, 0.1],
+    ['SLOPE DEG', ROOM, 'slopeDeg', 0, 12, 0.1],
     ['FRICTION', PHYS, 'friction', 0, 1, 0.01],
     ['ROLL RESIST', PHYS, 'rollResist', 0, 0.4, 0.005],
     ['SPIN CURVE', PHYS, 'magnus', 0, 0.03, 0.0005],
@@ -1048,6 +1048,7 @@ function createBallState() {
     held: true,            // sits still on the spot until kicked
     onFloor: true,
     stuckT: 0,
+    backT: -1,             // time since the ball turned back; -1 = not yet
   };
   return b;
 }
@@ -1059,11 +1060,13 @@ function resetBall(b) {
   b.w = [0, 0, 0];
   b.held = true;
   b.stuckT = 0;
+  b.backT = -1;
 }
 
 function kickBall(b, v, w) {
   b.held = false;
   b.stuckT = 0;
+  b.backT = -1;
   b.v = v.slice();
   b.w = w.slice();
   clampMotion(b);
@@ -1099,6 +1102,14 @@ function stepBall(b, dt) {
     if (b.stuckT > PHYS.stuckTime) resetBall(b);
   } else {
     b.stuckT = 0;
+  }
+
+  // Return: once the ball turns back toward the player, it has returnTime to reach the zone.
+  if (inNearZone(b.p)) {
+    b.backT = -1;
+  } else if (b.backT >= 0 || b.v[2] > 0) {
+    b.backT = Math.max(0, b.backT) + dt;
+    if (b.backT > PHYS.returnTime) resetBall(b);
   }
 }
 
