@@ -1,0 +1,9 @@
+node_modules/
+.DS_Store
+Thumbs.db
+.env
+.claude/settings.local.json
+
+# Local planning and agent notes (not published)
+.plans/
+CLAUDE.md
