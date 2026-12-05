@@ -58,16 +58,8 @@
     color: #e0b84a;
     font-size: 22px;
   }
-  /* Temporary (Phase 2): debug kick keys. Phase 3 removes it. */
-  #debug-hud {
-    position: fixed;
-    left: 8px;
-    bottom: 8px;
-    padding: 4px 6px;
-    background: rgba(7, 8, 11, 0.8);
-    color: #e0b84a;
-    font: bold 11px/1.3 "Courier New", ui-monospace, monospace;
-    letter-spacing: 1px;
+  #stage canvas.fx {
+    position: absolute;
     pointer-events: none;
   }
   #fallback .blink { animation: blink 1s steps(2, start) infinite; }
@@ -87,7 +79,7 @@
 </div>
 
 <script type="module">
-// @section CONFIG: OGL URL, ROOM, ROOM_BOXES, BALL, ZONE, PHYS, CAMERA, PALETTE
+// @section CONFIG: OGL URL, ROOM, ROOM_BOXES, BALL, ZONE, PHYS, KICK, CAMERA, PALETTE
 // Pinned OGL version. Listed as the snippet dependency.
 const OGL_URL = 'https://cdn.jsdelivr.net/npm/ogl@1.0.11/src/index.js';
 
@@ -153,6 +145,30 @@ const PHYS = {
   maxSpin: 120,
   stuckTime: 3.0,        // seconds still, outside the near zone, before a respawn
   stuckSpeed: 0.2,
+};
+
+// Swipe kick. Swipe speed is in canvas heights per second.
+const KICK = {
+  hitScale: 1.5,         // hit circle = ball radius on screen x this
+  hitMinPx: 16,          // smallest hit circle radius (CSS px), for touch
+  contactScale: 1.1,     // press offset / (ball radius x this) = contact (-1..1)
+  dirWindow: 0.07,       // seconds of path for direction and speed
+  minUp: 0.25,           // the swipe must go up the screen this much
+  speedMin: 0.4,         // swipe speed for the weakest kick
+  speedMax: 3.5,         // swipe speed for the strongest kick
+  vMin: 5,               // ball speed caps (m/s)
+  vMax: 24,
+  maxYawDeg: 40,         // aim limit to the sides
+  liftDrive: 7,          // launch angle (deg): centre hit
+  liftChip: 46,          // low hit
+  liftDip: 22,           // high hit
+  chipSlow: 0.25,        // a low hit loses this much speed
+  backspin: 35,          // rad/s at a full low hit
+  topspin: 55,           // rad/s at a full high hit
+  sideSpin: 60,          // rad/s at a full side hit
+  curlDeg: 7,            // a side hit starts this far the other way
+  trailLife: 0.25,       // seconds
+  flashLife: 0.16,
 };
 
 const CAMERA = {
@@ -311,10 +327,11 @@ function start(OGL) {
   window.addEventListener('keydown', (e) => {
     if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === 'r' || e.key === 'R') resetBall(ball);
-    else if (DEBUG_KICKS[e.key]) debugKick(ball, DEBUG_KICKS[e.key]);
   });
-  showDebugHud();
-  window.kickBall = { ball, PHYS, kick: (v, w) => kickBall(ball, v, w), reset: () => resetBall(ball), step: (dt = PHYS.step) => stepBall(ball, dt) };
+  const swipe = createSwipeInput(gl.canvas, camera, ball, OGL);
+  addEventListener('resize', () => swipe.layout());
+  swipe.layout();
+  window.kickBall = { ball, PHYS, KICK, ballOnScreen: () => swipe.ballOnScreen(), kick: (v, w) => kickBall(ball, v, w), reset: () => resetBall(ball), step: (dt = PHYS.step) => stepBall(ball, dt) };
 
   // --- Loop: fixed physics step, render at the display rate ---
   let last = performance.now();
@@ -330,8 +347,235 @@ function start(OGL) {
     ballView.update(ball, acc / PHYS.step);
     renderer.render({ scene, camera, target });
     renderer.render({ scene: post });
+    swipe.draw(performance.now());
   }
   requestAnimationFrame(frame);
+}
+
+// @section INPUT: swipe kick, ball hit test, shot mapping, trail overlay
+// ---------------------------------------------------------------------------
+// One pointer swipe = one kick. Mouse and touch use the same Pointer Events.
+// Contact: a swipe that starts on the ball uses the press point (low = chip,
+// high = dip, side = curve). A swipe from outside uses the sideways offset of
+// the path for curve, at centre height (drive).
+// ---------------------------------------------------------------------------
+function createSwipeInput(canvas, camera, ball, OGL) {
+  const { Vec3, Mat4 } = OGL;
+  const fx = document.createElement('canvas');
+  fx.className = 'fx';
+  canvas.parentNode.appendChild(fx);
+  const ctx = fx.getContext('2d');
+
+  let rect = canvas.getBoundingClientRect();
+  let sw = null;            // active swipe
+  const trail = [];         // { x, y, t, br } CSS px; br = break before this point
+  let flash = null;         // { x, y, t }
+
+  function layout() {
+    rect = canvas.getBoundingClientRect();
+    const aspect = rect.width / Math.max(1, rect.height);
+    fx.width = Math.max(1, Math.round(PIXEL_H * aspect));
+    fx.height = PIXEL_H;
+    fx.style.left = rect.left + 'px';
+    fx.style.top = rect.top + 'px';
+    fx.style.width = rect.width + 'px';
+    fx.style.height = rect.height + 'px';
+  }
+
+  // Ball centre and radius on screen (CSS px, relative to the canvas).
+  function ballOnScreen() {
+    const P = camera.projectionMatrix, V = camera.viewMatrix, p = ball.p;
+    const vx = V[0] * p[0] + V[4] * p[1] + V[8] * p[2] + V[12];
+    const vy = V[1] * p[0] + V[5] * p[1] + V[9] * p[2] + V[13];
+    const vz = V[2] * p[0] + V[6] * p[1] + V[10] * p[2] + V[14];
+    const cx = P[0] * vx + P[8] * vz;
+    const cy = P[5] * vy + P[9] * vz;
+    const w = -vz;
+    if (w <= 0.01) return null;
+    const r = BALL.r * P[5] / w * rect.height / 2;
+    return {
+      x: (cx / w * 0.5 + 0.5) * rect.width,
+      y: (0.5 - cy / w * 0.5) * rect.height,
+      r,
+      hit: Math.max(r * KICK.hitScale, KICK.hitMinPx),
+    };
+  }
+
+  // Screen point (CSS px) -> point on the plane y = h, or null.
+  const inv = new Mat4();
+  function screenToPlane(sx, sy, h) {
+    inv.multiply(camera.projectionMatrix, camera.viewMatrix).inverse();
+    const nx = sx / rect.width * 2 - 1, ny = 1 - sy / rect.height * 2;
+    const a = new Vec3(nx, ny, -1).applyMatrix4(inv);
+    const b = new Vec3(nx, ny, 1).applyMatrix4(inv);
+    const dy = b.y - a.y;
+    if (Math.abs(dy) < 1e-6) return null;
+    const t = (h - a.y) / dy;
+    if (t < 0) return null;
+    return [a.x + (b.x - a.x) * t, a.z + (b.z - a.z) * t];
+  }
+
+  // Direction and speed from the path in the last dirWindow seconds.
+  function motion(cur) {
+    const pts = sw.pts;
+    let i = pts.length - 1;
+    while (i > 0 && cur.t - pts[i - 1].t <= KICK.dirWindow) i--;
+    let from = pts[i];
+    if (from === cur && i > 0) from = pts[i - 1];
+    const dx = cur.x - from.x, dy = cur.y - from.y;
+    const dt = Math.max(0.008, cur.t - from.t);
+    const len = Math.hypot(dx, dy);
+    return { dx, dy, len, speed: len / dt / rect.height };
+  }
+
+  function tryKick(cur, bs, contact) {
+    const m = motion(cur);
+    if (m.len < 2 || -m.dy < KICK.minUp * m.len) return false; // must go up the screen
+    const shot = makeShot(m, bs, contact);
+    if (!shot) return false;
+    kickBall(ball, shot.v, shot.w);
+    sw.done = true;
+    flash = { x: bs.x + contact.ox * bs.r, y: bs.y - contact.oy * bs.r, t: cur.t };
+    return true;
+  }
+
+  function makeShot(m, bs, c) {
+    // Aim: map the screen direction onto the floor plane at the ball.
+    const k = 40 / m.len;
+    const A = screenToPlane(bs.x, bs.y, ball.p[1]);
+    const B = screenToPlane(bs.x + m.dx * k, bs.y + m.dy * k, ball.p[1]);
+    if (!A || !B) return null;
+    const deg = Math.PI / 180;
+    let yaw = Math.atan2(B[0] - A[0], -(B[1] - A[1]));
+    yaw = Math.max(-KICK.maxYawDeg * deg, Math.min(KICK.maxYawDeg * deg, yaw));
+    yaw += c.ox * KICK.curlDeg * deg;
+
+    const power = Math.min(1, Math.max(0, (m.speed - KICK.speedMin) / (KICK.speedMax - KICK.speedMin)));
+    const low = Math.max(0, -c.oy), high = Math.max(0, c.oy);
+    const speed = (KICK.vMin + (KICK.vMax - KICK.vMin) * power) * (1 - KICK.chipSlow * low);
+    const elev = (KICK.liftDrive + (KICK.liftChip - KICK.liftDrive) * low + (KICK.liftDip - KICK.liftDrive) * high) * deg;
+
+    const h = Math.cos(elev) * speed;
+    const v = [Math.sin(yaw) * h, Math.sin(elev) * speed, -Math.cos(yaw) * h];
+    // Spin: about the travel "right" axis (back/top), and about y (curve).
+    const sp = 0.4 + 0.6 * power;
+    const wr = (KICK.backspin * low - KICK.topspin * high) * sp;
+    const wy = KICK.sideSpin * c.ox * sp;   // right-side hit (ox > 0) curves left
+    const w = [Math.cos(yaw) * wr, wy, Math.sin(yaw) * wr];
+    return { v, w };
+  }
+
+  function point(e) {
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top, t: e.timeStamp / 1000 };
+  }
+
+  function onDown(e) {
+    if (sw) return;
+    e.preventDefault();
+    rect = canvas.getBoundingClientRect();
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* pointer already gone */ }
+    const p = point(e);
+    sw = { id: e.pointerId, pts: [p], done: false, contact: null };
+    trail.push({ x: p.x, y: p.y, t: performance.now(), br: true });
+    const bs = ballOnScreen();
+    if (bs && Math.hypot(p.x - bs.x, p.y - bs.y) <= bs.hit) {
+      // Swipe starts on the ball: the press point is the contact.
+      const s = bs.r * KICK.contactScale;
+      let ox = (p.x - bs.x) / s, oy = -(p.y - bs.y) / s;
+      const l = Math.hypot(ox, oy);
+      if (l > 1) { ox /= l; oy /= l; }
+      sw.contact = { ox, oy };
+    }
+  }
+
+  function onMove(e) {
+    if (!sw || e.pointerId !== sw.id) return;
+    const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+    for (const ev of (evs.length ? evs : [e])) step(point(ev));
+  }
+
+  function step(p) {
+    const prev = sw.pts[sw.pts.length - 1];
+    sw.pts.push(p);
+    if (sw.pts.length > 64) sw.pts.shift();
+    trail.push({ x: p.x, y: p.y, t: performance.now(), br: false });
+    if (sw.done || !inNearZone(ball.p)) return;
+    const bs = ballOnScreen();
+    if (!bs) return;
+    if (sw.contact) {
+      // Started on the ball: kick when the pointer leaves the hit circle.
+      if (Math.hypot(p.x - bs.x, p.y - bs.y) > bs.hit) {
+        if (!tryKick(p, bs, sw.contact)) sw.contact = null; // wrong way: treat as an outside swipe
+      }
+      return;
+    }
+    // Started outside: kick when this path segment crosses the hit circle.
+    const sx = p.x - prev.x, sy = p.y - prev.y;
+    const l2 = sx * sx + sy * sy;
+    const t = l2 > 0 ? Math.max(0, Math.min(1, ((bs.x - prev.x) * sx + (bs.y - prev.y) * sy) / l2)) : 0;
+    const qx = prev.x + sx * t, qy = prev.y + sy * t;
+    if (Math.hypot(qx - bs.x, qy - bs.y) > bs.hit) return;
+    const ox = Math.max(-1, Math.min(1, (qx - bs.x) / (bs.r * KICK.contactScale)));
+    tryKick(p, bs, { ox, oy: 0 });
+  }
+
+  function onUp(e) {
+    if (!sw || e.pointerId !== sw.id) return;
+    // A short flick that ends on the ball still kicks.
+    if (e.type === 'pointerup' && !sw.done && sw.contact && sw.pts.length > 1 && inNearZone(ball.p)) {
+      const bs = ballOnScreen();
+      if (bs) tryKick(sw.pts[sw.pts.length - 1], bs, sw.contact);
+    }
+    sw = null;
+  }
+
+  canvas.addEventListener('pointerdown', onDown);
+  canvas.addEventListener('pointermove', onMove);
+  canvas.addEventListener('pointerup', onUp);
+  canvas.addEventListener('pointercancel', onUp);
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  // --- Pixel trail and contact flash, on the low-res overlay ---
+  const TRAIL_COLORS = ['#d8dde0', '#9a9ea8', '#4a4f59'];
+  function draw(now) {
+    const W = fx.width, H = fx.height;
+    ctx.clearRect(0, 0, W, H);
+    const sx = W / rect.width, sy = H / rect.height;
+    const life = KICK.trailLife * 1000;
+    while (trail.length && now - trail[0].t > life) trail.shift();
+
+    for (let i = 1; i < trail.length; i++) {
+      const b = trail[i];
+      if (b.br) continue;
+      const a = trail[i - 1];
+      const age = (now - b.t) / life;
+      ctx.fillStyle = TRAIL_COLORS[Math.min(2, Math.floor(age * 3))];
+      const size = age < 0.35 ? 2 : 1;
+      const x0 = a.x * sx, y0 = a.y * sy, x1 = b.x * sx, y1 = b.y * sy;
+      const n = Math.max(1, Math.ceil(Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0))));
+      for (let j = 0; j <= n; j++) {
+        const x = Math.floor(x0 + (x1 - x0) * j / n), y = Math.floor(y0 + (y1 - y0) * j / n);
+        ctx.fillRect(x, y, size, size);
+      }
+    }
+
+    if (flash) {
+      const f = (now / 1000 - flash.t) / KICK.flashLife;
+      if (f > 1 || f < -1) { flash = null; return; }
+      const fxp = Math.floor(flash.x * sx), fyp = Math.floor(flash.y * sy);
+      const r = 2 + Math.round(Math.max(0, f) * 4);
+      ctx.fillStyle = '#e0b84a';
+      for (let d = 2; d <= r; d++) {
+        for (const [ux, uy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) ctx.fillRect(fxp + ux * d, fyp + uy * d, 1, 1);
+        const q = Math.round(d * 0.7);
+        for (const [ux, uy] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) ctx.fillRect(fxp + ux * q, fyp + uy * q, 1, 1);
+      }
+      ctx.fillStyle = '#d8dde0';
+      ctx.fillRect(fxp - 1, fyp - 1, 3, 3);
+    }
+  }
+
+  return { layout, draw, ballOnScreen, isActive: () => !!sw };
 }
 
 // @section PHYSICS: ball state, kick, reset, step, collisions, spin
@@ -535,34 +779,6 @@ function integrateSpin(b, h) {
   ];
   const l = Math.hypot(...q) || 1;
   b.q = q.map((c) => c / l);
-}
-
-// @section DEBUG: debug kick keys and HUD (temporary, remove in P3-9)
-// ---------------------------------------------------------------------------
-// Debug kicks (temporary, Phase 2 only). Keys 1-6. Phase 3 removes them.
-// Velocity (m/s) and spin (rad/s). Flight is toward -z.
-// Spin -x = topspin (dips), +x = backspin (floats), +/-y = side spin (curves).
-// ---------------------------------------------------------------------------
-const DEBUG_KICKS = {
-  '1': { name: 'DRIVE', v: [0, 2.5, -16], w: [8, 0, 0] },
-  '2': { name: 'CHIP', v: [0, 8, -8.5], w: [25, 0, 0] },
-  '3': { name: 'DIP', v: [0, 5.5, -14], w: [-35, 0, 0] },
-  '4': { name: 'CURVE R', v: [-2.4, 3, -13], w: [0, -42, 0] },
-  '5': { name: 'CURVE L', v: [2.4, 3, -13], w: [0, 42, 0] },
-  '6': { name: 'BLAST', v: null, w: null },
-};
-
-function debugKick(b, k) {
-  if (k.v) { kickBall(b, k.v, k.w); return; }
-  const rnd = (a) => (Math.random() * 2 - 1) * a;
-  kickBall(b, [rnd(6), 2 + Math.random() * 6, -18 - Math.random() * 8], [rnd(40), rnd(40), rnd(40)]);
-}
-
-function showDebugHud() {
-  const hud = document.createElement('div');
-  hud.id = 'debug-hud';
-  hud.textContent = 'DEBUG  ' + Object.entries(DEBUG_KICKS).map(([k, d]) => `${k} ${d.name}`).join('  ') + '  R RESET';
-  document.body.appendChild(hud);
 }
 
 // @section BALL-VIEW: ball mesh and blob shadow
