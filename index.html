@@ -57,6 +57,18 @@
     color: #e0b84a;
     font-size: 22px;
   }
+  /* Temporary (Phase 2): debug kick keys. Phase 3 removes it. */
+  #debug-hud {
+    position: fixed;
+    left: 8px;
+    bottom: 8px;
+    padding: 4px 6px;
+    background: rgba(7, 8, 11, 0.8);
+    color: #e0b84a;
+    font: bold 11px/1.3 "Courier New", ui-monospace, monospace;
+    letter-spacing: 1px;
+    pointer-events: none;
+  }
   #fallback .blink { animation: blink 1s steps(2, start) infinite; }
   @keyframes blink { to { visibility: hidden; } }
 </style>
@@ -91,6 +103,54 @@ const ROOM = {
 };
 ROOM.slope = Math.tan(ROOM.slopeDeg * Math.PI / 180);
 const floorY = (z) => (z >= ROOM.front ? 0 : ROOM.slope * (ROOM.front - z));
+
+// Solid boxes in the room: side pillars, a ceiling beam over each pillar pair,
+// and the ceiling light strips. The room mesh and the physics both use them.
+const ROOM_BOXES = (() => {
+  const { halfW: hw, back: B, ceil: C } = ROOM;
+  const boxes = [];
+  const add = (kind, x0, y0, z0, x1, y1, z1) => boxes.push({ kind, min: [x0, y0, z0], max: [x1, y1, z1] });
+  const pw = 0.14;   // pillar depth from the wall
+  const ph = 0.22;   // pillar half length along z
+  for (let z = 2.0; z > B + 0.5; z -= 3.0) {
+    const y0 = floorY(z + ph) - 0.05;
+    add('pillar', hw - pw, y0, z - ph, hw, C, z + ph);
+    add('pillar', -hw, y0, z - ph, -hw + pw, C, z + ph);
+    add('beam', -hw, C - 0.22, z - 0.16, hw, C, z + 0.16);
+  }
+  for (let z = 0.5; z > B; z -= 3.0) {
+    add('lamp', -1.3, C - 0.06, z - 0.1, 1.3, C, z + 0.1);
+  }
+  return boxes;
+})();
+
+// ---------------------------------------------------------------------------
+// Ball and physics settings. Units: metres, seconds, radians.
+// PHYS values are live, so the Phase 4 tuning panel can change them.
+// ---------------------------------------------------------------------------
+const BALL = {
+  r: 0.13,               // a little larger than a real ball, so it reads at 240p
+  spot: [0, -0.3],       // start spot (x, z), painted on the floor
+};
+const ZONE = { zFar: -1.6, halfW: 1.6 };  // near zone, same as the floor paint
+
+const PHYS = {
+  step: 1 / 120,         // fixed physics time step
+  gravity: 9.81,
+  drag: 0.011,           // quadratic air drag: a = -drag * |v| * v
+  magnus: 0.012,         // a = magnus * (spin x v)
+  spinDecay: 0.35,       // spin loss per second in the air
+  bounceFloor: 0.6,      // restitution
+  bounceWall: 0.62,
+  bounceCeil: 0.5,
+  friction: 0.35,        // Coulomb friction at each contact
+  rollResist: 0.06,      // rolling resistance (m/s^2); must stay below the slope pull
+  restSpeed: 0.35,       // impacts slower than this do not bounce
+  maxSpeed: 40,
+  maxSpin: 120,
+  stuckTime: 3.0,        // seconds still, outside the near zone, before a respawn
+  stuckSpeed: 0.2,
+};
 
 const CAMERA = {
   pos: [0, 3.05, 3.0],   // high, above head height, behind the lip
@@ -237,12 +297,313 @@ function start(OGL) {
   window.addEventListener('orientationchange', layout);
   layout();
 
-  function frame() {
+  // --- Ball ---
+  const ball = createBallState();
+  const ballView = buildBall(gl, OGL);
+  scene.addChild(ballView.shadow);
+  scene.addChild(ballView.mesh);
+
+  window.addEventListener('keydown', (e) => {
+    if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'r' || e.key === 'R') resetBall(ball);
+    else if (DEBUG_KICKS[e.key]) debugKick(ball, DEBUG_KICKS[e.key]);
+  });
+  showDebugHud();
+  window.kickBall = { ball, PHYS, kick: (v, w) => kickBall(ball, v, w), reset: () => resetBall(ball), step: (dt = PHYS.step) => stepBall(ball, dt) };
+
+  // --- Loop: fixed physics step, render at the display rate ---
+  let last = performance.now();
+  let acc = 0;
+  function frame(now) {
     requestAnimationFrame(frame);
+    acc += Math.min(0.1, Math.max(0, (now - last) / 1000)); // no catch-up storm after a hidden tab
+    last = now;
+    while (acc >= PHYS.step) {
+      stepBall(ball, PHYS.step);
+      acc -= PHYS.step;
+    }
+    ballView.update(ball, acc / PHYS.step);
     renderer.render({ scene, camera, target });
     renderer.render({ scene: post });
   }
   requestAnimationFrame(frame);
+}
+
+// ---------------------------------------------------------------------------
+// Ball physics: one sphere against the room planes and boxes.
+// ---------------------------------------------------------------------------
+const v3 = {
+  dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+  cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
+  len: (a) => Math.hypot(a[0], a[1], a[2]),
+  addScaled: (a, b, s) => { a[0] += b[0] * s; a[1] += b[1] * s; a[2] += b[2] * s; return a; },
+  scale: (a, s) => { a[0] *= s; a[1] *= s; a[2] *= s; return a; },
+};
+
+// Half-space walls: a point on the plane, and the normal into the room.
+const ROOM_PLANES = (() => {
+  const { halfW: hw, front: F, back: B, ceil: C, slope: s, lipDepth } = ROOM;
+  const l = Math.hypot(1, s);
+  return [
+    { o: [0, 0, F], n: [0, 1 / l, s / l], kind: 'floor' },        // sloped floor
+    { o: [0, 0, F - lipDepth], n: [0, 0, -1], kind: 'wall' },     // front lip (full height, so the ball never leaves)
+    { o: [0, 0, B], n: [0, 0, 1], kind: 'wall' },                 // back wall
+    { o: [-hw, 0, 0], n: [1, 0, 0], kind: 'wall' },
+    { o: [hw, 0, 0], n: [-1, 0, 0], kind: 'wall' },
+    { o: [0, C, 0], n: [0, -1, 0], kind: 'ceil' },
+  ];
+})();
+
+function spotPos() {
+  const [x, z] = BALL.spot;
+  return [x, floorY(z) + BALL.r, z];
+}
+
+function createBallState() {
+  const b = {
+    p: spotPos(), prev: spotPos(),
+    v: [0, 0, 0],
+    w: [0, 0, 0],          // spin (angular velocity, world space)
+    q: [0, 0, 0, 1],       // orientation quaternion
+    held: true,            // sits still on the spot until kicked
+    onFloor: true,
+    stuckT: 0,
+  };
+  return b;
+}
+
+function resetBall(b) {
+  b.p = spotPos();
+  b.prev = spotPos();
+  b.v = [0, 0, 0];
+  b.w = [0, 0, 0];
+  b.held = true;
+  b.stuckT = 0;
+}
+
+function kickBall(b, v, w) {
+  b.held = false;
+  b.stuckT = 0;
+  b.v = v.slice();
+  b.w = w.slice();
+  clampMotion(b);
+}
+
+const inNearZone = (p) => p[2] > ZONE.zFar && Math.abs(p[0]) < ZONE.halfW;
+
+function clampMotion(b) {
+  const sv = v3.len(b.v);
+  if (sv > PHYS.maxSpeed) v3.scale(b.v, PHYS.maxSpeed / sv);
+  const sw = v3.len(b.w);
+  if (sw > PHYS.maxSpin) v3.scale(b.w, PHYS.maxSpin / sw);
+}
+
+function stepBall(b, dt) {
+  b.prev = b.p.slice();
+  if (b.held) return;
+
+  // Substeps keep a fast ball from passing through thin boxes (beams, pillars).
+  const n = Math.min(8, Math.max(1, Math.ceil(v3.len(b.v) * dt / (BALL.r * 0.5))));
+  const h = dt / n;
+  for (let i = 0; i < n; i++) substep(b, h);
+
+  // Safety: a broken state or an escape respawns the ball.
+  const bad = [...b.p, ...b.v, ...b.w].some((x) => !Number.isFinite(x));
+  const out = Math.abs(b.p[0]) > ROOM.halfW + 0.5 || b.p[2] > ROOM.front + 0.5 ||
+    b.p[2] < ROOM.back - 0.5 || b.p[1] < -1 || b.p[1] > ROOM.ceil + 1;
+  if (bad || out) { resetBall(b); return; }
+
+  // Return: a ball that stops far away respawns after a short time.
+  if (!inNearZone(b.p) && v3.len(b.v) < PHYS.stuckSpeed) {
+    b.stuckT += dt;
+    if (b.stuckT > PHYS.stuckTime) resetBall(b);
+  } else {
+    b.stuckT = 0;
+  }
+}
+
+function substep(b, h) {
+  const { p, v, w } = b;
+
+  // Forces: gravity, quadratic drag, Magnus (spin x velocity).
+  const speed = v3.len(v);
+  const m = v3.cross(w, v);
+  v[0] += (-PHYS.drag * speed * v[0] + PHYS.magnus * m[0]) * h;
+  v[1] += (-PHYS.gravity - PHYS.drag * speed * v[1] + PHYS.magnus * m[1]) * h;
+  v[2] += (-PHYS.drag * speed * v[2] + PHYS.magnus * m[2]) * h;
+  v3.scale(w, Math.exp(-PHYS.spinDecay * h));
+  v3.addScaled(p, v, h);
+
+  // Contacts.
+  b.onFloor = false;
+  for (const pl of ROOM_PLANES) {
+    const d = (p[0] - pl.o[0]) * pl.n[0] + (p[1] - pl.o[1]) * pl.n[1] + (p[2] - pl.o[2]) * pl.n[2];
+    if (d < BALL.r) contact(b, pl.n, BALL.r - d, pl.kind, h);
+  }
+  for (const box of ROOM_BOXES) collideBox(b, box, h);
+
+  clampMotion(b);
+  integrateSpin(b, h);
+}
+
+function collideBox(b, box, h) {
+  const p = b.p;
+  const r = BALL.r;
+  if (p[0] < box.min[0] - r || p[0] > box.max[0] + r ||
+      p[1] < box.min[1] - r || p[1] > box.max[1] + r ||
+      p[2] < box.min[2] - r || p[2] > box.max[2] + r) return;
+  const c = [0, 1, 2].map((i) => Math.min(box.max[i], Math.max(box.min[i], p[i])));
+  const d = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
+  const dist = v3.len(d);
+  if (dist >= r) return;
+  if (dist > 1e-6) {
+    contact(b, v3.scale(d, 1 / dist), r - dist, 'wall', h);
+    return;
+  }
+  // Centre inside the box: push out on the shallowest axis.
+  let best = 0, bestPen = Infinity, sign = 1;
+  for (let i = 0; i < 3; i++) {
+    const lo = p[i] - box.min[i], hi = box.max[i] - p[i];
+    if (lo < bestPen) { bestPen = lo; best = i; sign = -1; }
+    if (hi < bestPen) { bestPen = hi; best = i; sign = 1; }
+  }
+  const n = [0, 0, 0];
+  n[best] = sign;
+  contact(b, n, bestPen + r, 'wall', h);
+}
+
+// Impulse response at one contact: bounce on the normal, and friction that
+// couples slide and spin (a hollow ball: I = 2/3 m r^2).
+function contact(b, n, pen, kind, h) {
+  const { v, w } = b;
+  v3.addScaled(b.p, n, pen);
+  if (n[1] > 0.7) b.onFloor = true;
+
+  const vn = v3.dot(v, n);
+  if (vn >= 0) return 0;
+
+  const e = -vn < PHYS.restSpeed ? 0 :
+    kind === 'floor' ? PHYS.bounceFloor : kind === 'ceil' ? PHYS.bounceCeil : PHYS.bounceWall;
+  const jn = -(1 + e) * vn;
+  v3.addScaled(v, n, jn);
+
+  // Contact point velocity, tangent part only.
+  const rc = [-n[0] * BALL.r, -n[1] * BALL.r, -n[2] * BALL.r];
+  const u = v3.cross(w, rc);
+  u[0] += v[0]; u[1] += v[1]; u[2] += v[2];
+  const un = v3.dot(u, n);
+  const ut = [u[0] - n[0] * un, u[1] - n[1] * un, u[2] - n[2] * un];
+  const utl = v3.len(ut);
+  if (utl > 1e-6) {
+    const k2 = (2 / 3) * BALL.r * BALL.r;
+    const jt = Math.min(utl / (1 + BALL.r * BALL.r / k2), PHYS.friction * jn);
+    const J = v3.scale(ut, -jt / utl);
+    v3.addScaled(v, J, 1);
+    v3.addScaled(w, v3.cross(rc, J), 1 / k2);
+  }
+
+  if (kind === 'floor') {
+    // Rolling resistance, and spin about the floor normal dies fast.
+    const vt = [v[0] - n[0] * v3.dot(v, n), v[1] - n[1] * v3.dot(v, n), v[2] - n[2] * v3.dot(v, n)];
+    const s = v3.len(vt);
+    if (s > 1e-6) {
+      const f = Math.max(0, 1 - PHYS.rollResist * h / s);
+      v3.addScaled(v, vt, f - 1);
+      v3.scale(w, f);
+    }
+    v3.addScaled(w, n, -v3.dot(w, n) * Math.min(1, 3 * h));
+  }
+  return -vn; // impact speed (Phase 4 uses it for sound volume)
+}
+
+// q' = q + 0.5 * dt * (w, 0) * q, then normalise.
+function integrateSpin(b, h) {
+  const [wx, wy, wz] = b.w;
+  const [x, y, z, s] = b.q;
+  const k = 0.5 * h;
+  const q = [
+    x + k * (wx * s + wy * z - wz * y),
+    y + k * (wy * s + wz * x - wx * z),
+    z + k * (wz * s + wx * y - wy * x),
+    s + k * (-wx * x - wy * y - wz * z),
+  ];
+  const l = Math.hypot(...q) || 1;
+  b.q = q.map((c) => c / l);
+}
+
+// ---------------------------------------------------------------------------
+// Debug kicks (temporary, Phase 2 only). Keys 1-6. Phase 3 removes them.
+// Velocity (m/s) and spin (rad/s). Flight is toward -z.
+// Spin -x = topspin (dips), +x = backspin (floats), +/-y = side spin (curves).
+// ---------------------------------------------------------------------------
+const DEBUG_KICKS = {
+  '1': { name: 'DRIVE', v: [0, 2.5, -16], w: [8, 0, 0] },
+  '2': { name: 'CHIP', v: [0, 8, -8.5], w: [25, 0, 0] },
+  '3': { name: 'DIP', v: [0, 5.5, -14], w: [-35, 0, 0] },
+  '4': { name: 'CURVE R', v: [-2.4, 3, -13], w: [0, -42, 0] },
+  '5': { name: 'CURVE L', v: [2.4, 3, -13], w: [0, 42, 0] },
+  '6': { name: 'BLAST', v: null, w: null },
+};
+
+function debugKick(b, k) {
+  if (k.v) { kickBall(b, k.v, k.w); return; }
+  const rnd = (a) => (Math.random() * 2 - 1) * a;
+  kickBall(b, [rnd(6), 2 + Math.random() * 6, -18 - Math.random() * 8], [rnd(40), rnd(40), rnd(40)]);
+}
+
+function showDebugHud() {
+  const hud = document.createElement('div');
+  hud.id = 'debug-hud';
+  hud.textContent = 'DEBUG  ' + Object.entries(DEBUG_KICKS).map(([k, d]) => `${k} ${d.name}`).join('  ') + '  R RESET';
+  document.body.appendChild(hud);
+}
+
+// ---------------------------------------------------------------------------
+// Ball view: panelled sphere and a blob shadow on the floor.
+// ---------------------------------------------------------------------------
+function buildBall(gl, OGL) {
+  const { Sphere, Plane, Program, Mesh } = OGL;
+
+  const mesh = new Mesh(gl, {
+    geometry: new Sphere(gl, { radius: BALL.r, widthSegments: 20, heightSegments: 14 }),
+    program: new Program(gl, {
+      vertex: BALL_VERT,
+      fragment: BALL_FRAG,
+      uniforms: { uCam: { value: CAMERA.pos } },
+    }),
+  });
+
+  const shadow = new Mesh(gl, {
+    geometry: new Plane(gl, { width: 1, height: 1 }),
+    program: new Program(gl, {
+      vertex: SHADOW_VERT,
+      fragment: SHADOW_FRAG,
+      uniforms: { uAlpha: { value: 0.6 }, uHalfW: { value: ROOM.halfW } },
+      transparent: true,
+      depthWrite: false,
+    }),
+  });
+  shadow.rotation.x = -Math.PI / 2 + Math.atan(ROOM.slope); // lie on the sloped floor
+  shadow.renderOrder = 1;
+  mesh.renderOrder = 2;
+
+  function update(b, alpha) {
+    const x = b.prev[0] + (b.p[0] - b.prev[0]) * alpha;
+    const y = b.prev[1] + (b.p[1] - b.prev[1]) * alpha;
+    const z = b.prev[2] + (b.p[2] - b.prev[2]) * alpha;
+    mesh.position.set(x, y, z);
+    mesh.quaternion.set(b.q[0], b.q[1], b.q[2], b.q[3]);
+
+    // Shadow: smaller and fainter as the ball rises.
+    const height = Math.max(0, y - BALL.r - floorY(z));
+    const k = 1 / (1 + height * 0.6);
+    const size = BALL.r * 2.4 * (0.65 + 0.35 * k);
+    shadow.position.set(x, floorY(z) + 0.012, z);
+    shadow.scale.set(size, size, 1);
+    shadow.program.uniforms.uAlpha.value = 0.85 * (0.5 + 0.5 * k);
+  }
+
+  return { mesh, shadow, update };
 }
 
 // ---------------------------------------------------------------------------
@@ -297,20 +658,8 @@ function buildRoom(gl, OGL) {
   // Lip at the front edge of the floor.
   box(-hw, -0.05, F - ROOM.lipDepth, hw, ROOM.lipHeight, F, SURF.lip);
 
-  // Side pillars, with a ceiling beam over each pair.
-  const pw = 0.14;   // pillar depth from the wall
-  const ph = 0.22;   // pillar half length along z
-  for (let z = 2.0; z > B + 0.5; z -= 3.0) {
-    const y0 = floorY(z + ph) - 0.05;
-    box(hw - pw, y0, z - ph, hw, C, z + ph, SURF.pillar);
-    box(-hw, y0, z - ph, -hw + pw, C, z + ph, SURF.pillar);
-    box(-hw, C - 0.22, z - 0.16, hw, C, z + 0.16, SURF.beam);
-  }
-
-  // Ceiling light strips between the beams.
-  for (let z = 0.5; z > B; z -= 3.0) {
-    box(-1.3, C - 0.06, z - 0.1, 1.3, C, z + 0.1, SURF.lamp);
-  }
+  // Side pillars, ceiling beams and light strips (shared with the physics).
+  for (const b of ROOM_BOXES) box(...b.min, ...b.max, SURF[b.kind]);
 
   const geometry = new Geometry(gl, {
     position: { size: 3, data: new Float32Array(pos) },
@@ -466,6 +815,75 @@ void main() {
   col = mix(col, vec3(0.05, 0.06, 0.08), smoothstep(6.0, 17.0, dist) * 0.7);
 
   gl_FragColor = vec4(col, 1.0);
+}`;
+
+const BALL_VERT = /* glsl */ `
+attribute vec3 position;
+attribute vec3 normal;
+uniform mat4 modelMatrix;
+uniform mat4 modelViewMatrix;
+uniform mat4 projectionMatrix;
+varying vec3 vObjN;
+varying vec3 vWorldN;
+varying vec3 vWorld;
+void main() {
+  vObjN = normal;                          // panels are fixed to the ball
+  vWorldN = mat3(modelMatrix) * normal;    // rotation only, no scale
+  vWorld = (modelMatrix * vec4(position, 1.0)).xyz;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}`;
+
+const BALL_FRAG = /* glsl */ `
+precision highp float;
+varying vec3 vObjN;
+varying vec3 vWorldN;
+varying vec3 vWorld;
+uniform vec3 uCam;
+void main() {
+  // Classic ball: 12 black pentagons at the icosahedron vertices,
+  // (0, +-1, +-phi) and its cyclic shifts. Take the nearest one.
+  vec3 a = abs(normalize(vObjN));
+  const float PHI = 1.618034;
+  float m = max(a.y + PHI * a.z, max(a.z + PHI * a.x, a.x + PHI * a.y)) / sqrt(1.0 + PHI * PHI);
+  float panel = step(0.925, m);
+  float seam = step(0.86, m) * (1.0 - step(0.875, m));  // thin ring of seams around each patch
+  vec3 base = mix(vec3(0.9, 0.92, 0.93), vec3(0.03, 0.03, 0.05), panel);
+  base *= 1.0 - 0.35 * seam;
+
+  vec3 n = normalize(vWorldN);
+  float light = 0.42 + 0.75 * max(dot(n, normalize(vec3(0.2, 1.0, 0.55))), 0.0);
+  vec3 col = base * light;
+
+  float dist = length(vWorld - uCam);
+  col = mix(col, vec3(0.05, 0.06, 0.08), smoothstep(6.0, 17.0, dist) * 0.6);
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+const SHADOW_VERT = /* glsl */ `
+attribute vec3 position;
+attribute vec2 uv;
+uniform mat4 modelMatrix;
+uniform mat4 modelViewMatrix;
+uniform mat4 projectionMatrix;
+varying vec2 vUv;
+varying vec3 vWorld;
+void main() {
+  vUv = uv;
+  vWorld = (modelMatrix * vec4(position, 1.0)).xyz;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}`;
+
+const SHADOW_FRAG = /* glsl */ `
+precision highp float;
+varying vec2 vUv;
+varying vec3 vWorld;
+uniform float uAlpha;
+uniform float uHalfW;
+void main() {
+  if (abs(vWorld.x) > uHalfW) discard;    // never paint on the walls
+  float d = length(vUv - 0.5) * 2.0;
+  float a = (1.0 - smoothstep(0.55, 1.0, d)) * uAlpha;
+  gl_FragColor = vec4(0.02, 0.05, 0.06, a);
 }`;
 
 const POST_VERT = /* glsl */ `
