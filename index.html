@@ -62,6 +62,64 @@
     position: absolute;
     pointer-events: none;
   }
+  /* Pixel UI over the canvas. --u = one low-res pixel in CSS px. */
+  #ui {
+    position: absolute;
+    pointer-events: none;
+    --u: 3px;
+    font: bold 11px/1.2 "Courier New", ui-monospace, monospace;
+    color: #d8dde0;
+  }
+  #ui button.px {
+    position: absolute;
+    top: calc(var(--u) * 4);
+    width: calc(var(--u) * 15);
+    height: calc(var(--u) * 15);
+    min-width: 40px;
+    min-height: 40px;
+    padding: calc(var(--u) * 2);
+    box-sizing: border-box;
+    pointer-events: auto;
+    cursor: pointer;
+    color: #d8dde0;
+    background: #141821;
+    border: var(--u) solid #4a4f59;
+    box-shadow: var(--u) var(--u) 0 #07080b;
+    border-radius: 0;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+  }
+  #ui button.px svg { display: block; width: 100%; height: 100%; }
+  #ui button.px:hover { color: #e0b84a; border-color: #9a9ea8; }
+  #ui button.px:active { transform: translate(var(--u), var(--u)); box-shadow: none; }
+  #ui button.px:focus-visible { outline: var(--u) solid #e0b84a; }
+  #ui button.reset { left: calc(var(--u) * 4); }
+  #ui button.mute { right: calc(var(--u) * 4); }
+  #ui .tune {
+    position: absolute;
+    left: calc(var(--u) * 4);
+    top: calc(var(--u) * 22);
+    width: 260px;
+    padding: 8px 10px;
+    pointer-events: auto;
+    background: rgba(7, 8, 11, 0.88);
+    border: 2px solid #4a4f59;
+  }
+  #ui .tune[hidden] { display: none; }
+  #ui .tune .hd { color: #e0b84a; margin-bottom: 6px; }
+  #ui .tune .hd span { float: right; color: #6e737d; }
+  #ui .tune label { display: grid; grid-template-columns: 92px 1fr 48px; align-items: center; gap: 6px; }
+  #ui .tune input { width: 100%; accent-color: #1c8079; }
+  #ui .tune output { text-align: right; color: #38a898; }
+  #ui .tune .bar { display: flex; gap: 8px; margin-top: 8px; }
+  #ui .tune .bar button {
+    flex: 1;
+    font: inherit;
+    color: #d8dde0;
+    background: #232934;
+    border: 2px solid #4a4f59;
+    cursor: pointer;
+  }
   #fallback .blink { animation: blink 1s steps(2, start) infinite; }
   @keyframes blink { to { visibility: hidden; } }
 </style>
@@ -91,7 +149,7 @@ const ROOM = {
   front: 1.0,            // z of the floor front edge (the lip)
   back: -11.0,           // z of the back wall: 12 m deep = 3x the width
   ceil: 4.0,             // ceiling height (flat)
-  slopeDeg: 3.0,         // floor rises toward the back, so the ball rolls back
+  slopeDeg: 4.5,         // floor rises toward the back, so the ball rolls back
   apron: 3.4,            // floor and walls continue behind the lip to here
   lipDepth: 0.14,        // lip size, front edge of the floor
   lipHeight: 0.12,
@@ -101,9 +159,12 @@ const floorY = (z) => (z >= ROOM.front ? 0 : ROOM.slope * (ROOM.front - z));
 
 // Solid boxes in the room: side pillars, a ceiling beam over each pillar pair,
 // and the ceiling light strips. The room mesh and the physics both use them.
-const ROOM_BOXES = (() => {
+// makeRoomBoxes() fills the array again when the tuning panel changes the slope.
+const ROOM_BOXES = [];
+function makeRoomBoxes() {
   const { halfW: hw, back: B, ceil: C } = ROOM;
-  const boxes = [];
+  const boxes = ROOM_BOXES;
+  boxes.length = 0;
   const add = (kind, x0, y0, z0, x1, y1, z1) => boxes.push({ kind, min: [x0, y0, z0], max: [x1, y1, z1] });
   const pw = 0.14;   // pillar depth from the wall
   const ph = 0.22;   // pillar half length along z
@@ -116,8 +177,8 @@ const ROOM_BOXES = (() => {
   for (let z = 0.5; z > B; z -= 3.0) {
     add('lamp', -1.3, C - 0.06, z - 0.1, 1.3, C, z + 0.1);
   }
-  return boxes;
-})();
+}
+makeRoomBoxes();
 
 // ---------------------------------------------------------------------------
 // Ball and physics settings. Units: metres, seconds, radians.
@@ -176,6 +237,14 @@ const CAMERA = {
   look: [0, 0.35, -6.0], // tilted down the room
   fitMargin: 1.04,       // a little floor margin at the sides
   lipScreenY: -0.7,      // tall screens: lip stays this low (NDC, -1 = bottom)
+};
+
+// Chip sounds. Volume of a hit = (impact speed / fullSpeed), clamped.
+const SOUND = {
+  master: 0.5,
+  minImpact: 0.6,        // m/s: softer hits make no sound
+  fullSpeed: 9,          // m/s: hits at this speed play at full volume
+  gap: 0.045,            // seconds: shortest gap between two sounds of one kind
 };
 
 const PIXEL_H = 240;            // low-res buffer height
@@ -242,7 +311,8 @@ function start(OGL) {
   camera.lookAt(CAMERA.look);
 
   const scene = new Transform();
-  scene.addChild(buildRoom(gl, OGL));
+  let roomMesh = buildRoom(gl, OGL);
+  scene.addChild(roomMesh);
 
   // --- Pixel pipeline: scene -> low-res target -> palette + dither -> screen ---
   let target = null;
@@ -324,14 +394,35 @@ function start(OGL) {
   scene.addChild(ballView.shadow);
   scene.addChild(ballView.mesh);
 
+  // --- Sound, hint, buttons and tuning panel ---
+  const audio = createAudio();
+  physEvents.impact = (kind, speed) => audio.impact(kind, speed);
+  const hint = createHint();
+  const swipe = createSwipeInput(gl.canvas, camera, ball, OGL, (power) => {
+    audio.kick(power);
+    hint.hide(performance.now());
+  });
+  const buttons = createButtons(() => resetBall(ball), audio);
+  const tuning = createTuning(buttons.ui, (deg) => {
+    setSlope(deg);
+    scene.removeChild(roomMesh);
+    roomMesh = buildRoom(gl, OGL);
+    scene.addChild(roomMesh);
+    if (ball.held) resetBall(ball);
+  });
+  const uiLayout = () => {
+    swipe.layout();
+    buttons.layout(gl.canvas.getBoundingClientRect());
+  };
+  addEventListener('resize', uiLayout);
+  uiLayout();
+
   window.addEventListener('keydown', (e) => {
     if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === 'r' || e.key === 'R') resetBall(ball);
+    if (e.key === 't' || e.key === 'T') tuning.toggle();
   });
-  const swipe = createSwipeInput(gl.canvas, camera, ball, OGL);
-  addEventListener('resize', () => swipe.layout());
-  swipe.layout();
-  window.kickBall = { ball, PHYS, KICK, ballOnScreen: () => swipe.ballOnScreen(), kick: (v, w) => kickBall(ball, v, w), reset: () => resetBall(ball), step: (dt = PHYS.step) => stepBall(ball, dt) };
+  window.kickBall = { ball, PHYS, KICK, ROOM, audio, ballOnScreen: () => swipe.ballOnScreen(), kick: (v, w) => kickBall(ball, v, w), reset: () => resetBall(ball), step: (dt = PHYS.step) => stepBall(ball, dt) };
 
   // --- Loop: fixed physics step, render at the display rate ---
   let last = performance.now();
@@ -347,7 +438,13 @@ function start(OGL) {
     ballView.update(ball, acc / PHYS.step);
     renderer.render({ scene, camera, target });
     renderer.render({ scene: post });
-    swipe.draw(performance.now());
+    const t = performance.now();
+    swipe.draw(t);
+    const bs = swipe.ballOnScreen();
+    if (bs) {
+      const k = swipe.fxScale();
+      hint.draw(swipe.ctx, t, { x: bs.x * k, y: bs.y * k, r: bs.r * k }, swipe.fx.width);
+    }
   }
   requestAnimationFrame(frame);
 }
@@ -359,7 +456,7 @@ function start(OGL) {
 // high = dip, side = curve). A swipe from outside uses the sideways offset of
 // the path for curve, at centre height (drive).
 // ---------------------------------------------------------------------------
-function createSwipeInput(canvas, camera, ball, OGL) {
+function createSwipeInput(canvas, camera, ball, OGL, onKick) {
   const { Vec3, Mat4 } = OGL;
   const fx = document.createElement('canvas');
   fx.className = 'fx';
@@ -435,6 +532,7 @@ function createSwipeInput(canvas, camera, ball, OGL) {
     if (!shot) return false;
     kickBall(ball, shot.v, shot.w);
     sw.done = true;
+    if (onKick) onKick(shot.power, contact);
     flash = { x: bs.x + contact.ox * bs.r, y: bs.y - contact.oy * bs.r, t: cur.t };
     return true;
   }
@@ -462,7 +560,7 @@ function createSwipeInput(canvas, camera, ball, OGL) {
     const wr = (KICK.backspin * low - KICK.topspin * high) * sp;
     const wy = KICK.sideSpin * c.ox * sp;   // right-side hit (ox > 0) curves left
     const w = [Math.cos(yaw) * wr, wy, Math.sin(yaw) * wr];
-    return { v, w };
+    return { v, w, power };
   }
 
   function point(e) {
@@ -575,7 +673,327 @@ function createSwipeInput(canvas, camera, ball, OGL) {
     }
   }
 
-  return { layout, draw, ballOnScreen, isActive: () => !!sw };
+  return { layout, draw, ballOnScreen, isActive: () => !!sw, ctx, fx, fxScale: () => fx.height / Math.max(1, rect.height) };
+}
+
+// @section AUDIO: WebAudio chip sounds (kick, floor bounce, wall hit), mute
+// ---------------------------------------------------------------------------
+// No audio files. Each sound is a short oscillator sweep plus a noise click.
+// The AudioContext starts on the first user gesture, as browsers require.
+// ---------------------------------------------------------------------------
+function createAudio() {
+  let ac = null, out = null, noise = null;
+  let muted = false;
+  const lastT = {};
+
+  function unlock() {
+    if (!ac) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      ac = new AC();
+      out = ac.createGain();
+      out.gain.value = muted ? 0 : SOUND.master;
+      out.connect(ac.destination);
+      // One second of white noise, used for every click and hiss.
+      noise = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+      const d = noise.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    }
+    if (ac.state === 'suspended') ac.resume();
+  }
+
+  // Pitch sweep f0 -> f1 over len seconds, with a fast attack and decay.
+  function tone(type, f0, f1, len, vol, t) {
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(f0, t);
+    o.frequency.exponentialRampToValueAtTime(f1, t + len);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + 0.004);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + len);
+    o.connect(g).connect(out);
+    o.start(t);
+    o.stop(t + len + 0.02);
+  }
+
+  function hiss(freq, len, vol, t) {
+    const s = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+    s.buffer = noise;
+    f.type = 'bandpass';
+    f.frequency.value = freq;
+    f.Q.value = 1.2;
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + len);
+    s.connect(f).connect(g).connect(out);
+    s.start(t, Math.random() * 0.5);
+    s.stop(t + len + 0.02);
+  }
+
+  // True if this kind of sound may play now (limits rattles to one sound).
+  function ready(kind) {
+    if (!ac || muted || ac.state !== 'running') return false;
+    const t = ac.currentTime;
+    if (t - (lastT[kind] || -1) < SOUND.gap) return false;
+    lastT[kind] = t;
+    return true;
+  }
+
+  // power 0..1
+  function kick(power) {
+    if (!ready('kick')) return;
+    const t = ac.currentTime, v = 0.35 + 0.65 * power;
+    tone('square', 260 + 120 * power, 55, 0.11, 0.5 * v, t);
+    hiss(2200, 0.05, 0.6 * v, t);
+  }
+
+  // kind: 'floor', 'wall' or 'ceil'; speed in m/s.
+  function impact(kind, speed) {
+    if (!ready(kind)) return;
+    const t = ac.currentTime;
+    const v = Math.min(1, speed / SOUND.fullSpeed);
+    const vol = 0.06 + 0.94 * v * v;
+    if (kind === 'floor') {
+      tone('triangle', 150 + 60 * v, 48, 0.09, 0.9 * vol, t);
+      hiss(700, 0.03, 0.25 * vol, t);
+    } else {
+      // Metal walls: a higher, brighter clang.
+      tone('square', 420 + 160 * v, 190, 0.07, 0.35 * vol, t);
+      tone('triangle', 1250, 900, 0.05, 0.25 * vol, t);
+      hiss(3200, 0.04, 0.4 * vol, t);
+    }
+  }
+
+  function setMuted(m) {
+    muted = m;
+    if (out) out.gain.setValueAtTime(m ? 0 : SOUND.master, ac.currentTime);
+  }
+
+  for (const ev of ['pointerdown', 'keydown', 'touchend']) {
+    window.addEventListener(ev, unlock, { capture: true, passive: true });
+  }
+  return { kick, impact, setMuted, isMuted: () => muted };
+}
+
+// @section UI: pixel buttons (reset, mute), onboarding hint, tuning panel
+// ---------------------------------------------------------------------------
+// Buttons are HTML (so they take clicks) with pixel icons in SVG. The hint
+// draws on the low-res overlay canvas, so it sits on the same pixel grid.
+// ---------------------------------------------------------------------------
+const ICONS = {
+  reset: [
+    '..####.#.',
+    '.#....##.',
+    '#....###.',
+    '#........',
+    '#.......#',
+    '#.......#',
+    '.#.....#.',
+    '..#####..',
+    '.........',
+  ],
+  soundOn: [
+    '...#.....',
+    '..##...#.',
+    '####.#..#',
+    '####..#.#',
+    '####..#.#',
+    '####..#.#',
+    '####.#..#',
+    '..##...#.',
+    '...#.....',
+  ],
+  soundOff: [
+    '...#.....',
+    '..##.....',
+    '####.....',
+    '####.#.#.',
+    '####..#..',
+    '####.#.#.',
+    '####.....',
+    '..##.....',
+    '...#.....',
+  ],
+};
+
+function iconSvg(rows) {
+  let r = '';
+  rows.forEach((row, y) => {
+    for (let x = 0; x < row.length; x++) if (row[x] === '#') r += `<rect x="${x}" y="${y}" width="1" height="1"/>`;
+  });
+  return `<svg viewBox="0 0 ${rows[0].length} ${rows.length}" shape-rendering="crispEdges" fill="currentColor" aria-hidden="true">${r}</svg>`;
+}
+
+// Tiny bitmap font (5 px high) for the hint. Only the letters it needs.
+const FONT = {
+  S: ['###', '#..', '###', '..#', '###'], W: ['#...#', '#...#', '#.#.#', '##.##', '#...#'],
+  I: ['###', '.#.', '.#.', '.#.', '###'], P: ['##.', '#.#', '##.', '#..', '#..'],
+  E: ['###', '#..', '##.', '#..', '###'], T: ['###', '.#.', '.#.', '.#.', '.#.'],
+  H: ['#.#', '#.#', '###', '#.#', '#.#'], R: ['##.', '#.#', '##.', '#.#', '#.#'],
+  O: ['###', '#.#', '#.#', '#.#', '###'], U: ['#.#', '#.#', '#.#', '#.#', '###'],
+  G: ['###', '#..', '#.#', '#.#', '###'], B: ['##.', '#.#', '##.', '#.#', '##.'],
+  A: ['###', '#.#', '###', '#.#', '#.#'], L: ['#..', '#..', '#..', '#..', '###'],
+};
+const textWidth = (s) => [...s].reduce((w, c) => w + (c === ' ' ? 2 : FONT[c][0].length) + 1, -1);
+function drawText(ctx, s, x, y, color) {
+  ctx.fillStyle = color;
+  for (const c of s) {
+    if (c === ' ') { x += 3; continue; }
+    const g = FONT[c];
+    g.forEach((row, gy) => { for (let gx = 0; gx < row.length; gx++) if (row[gx] === '#') ctx.fillRect(x + gx, y + gy, 1, 1); });
+    x += g[0].length + 1;
+  }
+}
+
+// Pointing hand, fingertip at (2..3, 0).
+const HAND = [
+  '..##....',
+  '..##....',
+  '..##....',
+  '..#####.',
+  '########',
+  '########',
+  '.#######',
+  '..#####.',
+  '..#####.',
+];
+function drawSprite(ctx, rows, x, y, fill, edge) {
+  ctx.fillStyle = edge;
+  rows.forEach((row, ry) => {
+    for (let rx = 0; rx < row.length; rx++) if (row[rx] === '#') ctx.fillRect(x + rx - 1, y + ry - 1, 3, 3);
+  });
+  ctx.fillStyle = fill;
+  rows.forEach((row, ry) => {
+    for (let rx = 0; rx < row.length; rx++) if (row[rx] === '#') ctx.fillRect(x + rx, y + ry, 1, 1);
+  });
+}
+
+// The onboarding hint: text plus a hand that swipes up through the ball.
+function createHint() {
+  let hideAt = 0;               // time the hint started to fade (0 = showing)
+  const CYCLE = 1.8;            // seconds per hand loop
+  return {
+    hide(now) { if (!hideAt) hideAt = now; },
+    // bs: ball on screen in overlay px (x, y, r).
+    draw(ctx, now, bs, W) {
+      if (!bs) return;
+      if (hideAt && now - hideAt > 300) return;
+      if (hideAt && Math.floor((now - hideAt) / 60) % 2) return; // blink out
+      const lines = ['SWIPE THROUGH', 'THE BALL'];
+      let y = Math.round(bs.y - bs.r - 44);
+      for (const l of lines) {
+        const x = Math.round(W / 2 - textWidth(l) / 2);
+        drawText(ctx, l, x + 1, y + 1, '#07080b');
+        drawText(ctx, l, x, y, '#e0b84a');
+        y += 7;
+      }
+      const f = (now / 1000 % CYCLE) / CYCLE;
+      if (f > 0.7) return;
+      const k = Math.min(1, f / 0.55);
+      const e = k * k * (3 - 2 * k);
+      const tipY = Math.round(bs.y + bs.r + 22 - e * (2 * bs.r + 40));
+      const tipX = Math.round(bs.x + 3);
+      // Short motion trail below the fingertip.
+      ctx.fillStyle = '#d8dde0';
+      for (let i = 2; i < 12 && k > 0.05; i += 2) ctx.fillRect(tipX - 1, tipY + i, i < 6 ? 2 : 1, 1);
+      drawSprite(ctx, HAND, tipX - 2, tipY, '#d8dde0', '#07080b');
+    },
+  };
+}
+
+// Pixel buttons over the canvas. Returns layout(rect).
+function createButtons(onReset, audio) {
+  const ui = document.createElement('div');
+  ui.id = 'ui';
+  stage.appendChild(ui);
+  const make = (cls, label, icon, fn) => {
+    const b = document.createElement('button');
+    b.className = 'px ' + cls;
+    b.setAttribute('aria-label', label);
+    b.title = label;
+    b.innerHTML = iconSvg(icon);
+    b.addEventListener('click', () => { fn(b); b.blur(); });
+    ui.appendChild(b);
+    return b;
+  };
+  make('reset', 'Reset ball (R)', ICONS.reset, onReset);
+  make('mute', 'Mute sound', ICONS.soundOn, (b) => {
+    audio.setMuted(!audio.isMuted());
+    const m = audio.isMuted();
+    b.innerHTML = iconSvg(m ? ICONS.soundOff : ICONS.soundOn);
+    b.setAttribute('aria-label', m ? 'Sound on' : 'Mute sound');
+    b.title = b.getAttribute('aria-label');
+  });
+  return {
+    ui,
+    layout(rect) {
+      ui.style.left = rect.left + 'px';
+      ui.style.top = rect.top + 'px';
+      ui.style.width = rect.width + 'px';
+      ui.style.height = rect.height + 'px';
+      ui.style.setProperty('--u', (rect.height / PIXEL_H).toFixed(3) + 'px');
+    },
+  };
+}
+
+// Hidden tuning panel (T key, desktop). Sliders change the live values.
+function createTuning(ui, setSlopeLive) {
+  const SLIDERS = [
+    ['GRAVITY', PHYS, 'gravity', 2, 20, 0.1],
+    ['BOUNCE FLOOR', PHYS, 'bounceFloor', 0, 0.95, 0.01],
+    ['BOUNCE WALL', PHYS, 'bounceWall', 0, 0.95, 0.01],
+    ['SLOPE DEG', ROOM, 'slopeDeg', 0, 8, 0.1],
+    ['FRICTION', PHYS, 'friction', 0, 1, 0.01],
+    ['ROLL RESIST', PHYS, 'rollResist', 0, 0.4, 0.005],
+    ['SPIN CURVE', PHYS, 'magnus', 0, 0.03, 0.0005],
+    ['SPIN DECAY', PHYS, 'spinDecay', 0, 2, 0.05],
+    ['KICK MAX', KICK, 'vMax', 10, 40, 0.5],
+    ['DRAG', PHYS, 'drag', 0, 0.03, 0.0005],
+  ];
+  const defaults = SLIDERS.map(([, o, k]) => o[k]);
+  const panel = document.createElement('div');
+  panel.className = 'tune';
+  panel.hidden = true;
+  panel.innerHTML = '<div class="hd">TUNING <span>T = CLOSE</span></div>';
+  const inputs = SLIDERS.map(([label, obj, key, min, max, step]) => {
+    const row = document.createElement('label');
+    row.innerHTML = `<span>${label}</span><input type="range" min="${min}" max="${max}" step="${step}"><output></output>`;
+    const inp = row.querySelector('input'), out = row.querySelector('output');
+    const show = () => { out.textContent = (+obj[key]).toFixed(step < 0.01 ? 4 : step < 0.1 ? 2 : 1); };
+    inp.value = obj[key];
+    show();
+    inp.addEventListener('input', () => {
+      const v = +inp.value;
+      if (obj === ROOM && key === 'slopeDeg') setSlopeLive(v); else obj[key] = v;
+      show();
+    });
+    panel.appendChild(row);
+    return { inp, show, obj, key };
+  });
+  const bar = document.createElement('div');
+  bar.className = 'bar';
+  bar.innerHTML = '<button type="button" data-a="copy">COPY</button><button type="button" data-a="reset">DEFAULTS</button>';
+  bar.addEventListener('click', (e) => {
+    const a = e.target.dataset && e.target.dataset.a;
+    if (a === 'copy') {
+      const vals = Object.fromEntries(SLIDERS.map(([, , k], i) => [k, +inputs[i].obj[k]]));
+      const txt = JSON.stringify(vals);
+      console.log('Kick Ball tuning:', txt);
+      if (navigator.clipboard) navigator.clipboard.writeText(txt).catch(() => {});
+    } else if (a === 'reset') {
+      SLIDERS.forEach(([, obj, key], i) => {
+        if (obj === ROOM && key === 'slopeDeg') setSlopeLive(defaults[i]); else obj[key] = defaults[i];
+        inputs[i].inp.value = defaults[i];
+        inputs[i].show();
+      });
+    }
+  });
+  panel.appendChild(bar);
+  ui.appendChild(panel);
+  // Keys typed in the panel do not reach the game.
+  panel.addEventListener('keydown', (e) => { if (e.key !== 't' && e.key !== 'T') e.stopPropagation(); });
+  return {
+    toggle() { panel.hidden = !panel.hidden; },
+  };
 }
 
 // @section PHYSICS: ball state, kick, reset, step, collisions, spin
@@ -592,10 +1010,9 @@ const v3 = {
 
 // Half-space walls: a point on the plane, and the normal into the room.
 const ROOM_PLANES = (() => {
-  const { halfW: hw, front: F, back: B, ceil: C, slope: s, lipDepth } = ROOM;
-  const l = Math.hypot(1, s);
+  const { halfW: hw, front: F, back: B, ceil: C, lipDepth } = ROOM;
   return [
-    { o: [0, 0, F], n: [0, 1 / l, s / l], kind: 'floor' },        // sloped floor
+    { o: [0, 0, F], n: [0, 1, 0], kind: 'floor' },                // sloped floor (normal set in setSlope)
     { o: [0, 0, F - lipDepth], n: [0, 0, -1], kind: 'wall' },     // front lip (full height, so the ball never leaves)
     { o: [0, 0, B], n: [0, 0, 1], kind: 'wall' },                 // back wall
     { o: [-hw, 0, 0], n: [1, 0, 0], kind: 'wall' },
@@ -603,6 +1020,19 @@ const ROOM_PLANES = (() => {
     { o: [0, C, 0], n: [0, -1, 0], kind: 'ceil' },
   ];
 })();
+
+// Change the floor slope (degrees) for the physics. The room mesh is built again in START.
+function setSlope(deg) {
+  ROOM.slopeDeg = deg;
+  ROOM.slope = Math.tan(deg * Math.PI / 180);
+  const l = Math.hypot(1, ROOM.slope);
+  ROOM_PLANES[0].n = [0, 1 / l, ROOM.slope / l];
+  makeRoomBoxes();
+}
+setSlope(ROOM.slopeDeg);
+
+// Hooks for other modules. impact(kind, speed) runs at each hard contact.
+const physEvents = { impact: null };
 
 function spotPos() {
   const [x, z] = BALL.spot;
@@ -736,6 +1166,7 @@ function contact(b, n, pen, kind, h) {
     kind === 'floor' ? PHYS.bounceFloor : kind === 'ceil' ? PHYS.bounceCeil : PHYS.bounceWall;
   const jn = -(1 + e) * vn;
   v3.addScaled(v, n, jn);
+  if (physEvents.impact && -vn > SOUND.minImpact) physEvents.impact(kind, -vn);
 
   // Contact point velocity, tangent part only.
   const rc = [-n[0] * BALL.r, -n[1] * BALL.r, -n[2] * BALL.r];
@@ -763,7 +1194,7 @@ function contact(b, n, pen, kind, h) {
     }
     v3.addScaled(w, n, -v3.dot(w, n) * Math.min(1, 3 * h));
   }
-  return -vn; // impact speed (Phase 4 uses it for sound volume)
+  return -vn; // impact speed
 }
 
 // q' = q + 0.5 * dt * (w, 0) * q, then normalise.
@@ -823,6 +1254,7 @@ function buildBall(gl, OGL) {
     const k = 1 / (1 + height * 0.6);
     const size = BALL.r * 2.4 * (0.65 + 0.35 * k);
     shadow.position.set(x, floorY(z) + 0.012, z);
+    shadow.rotation.x = -Math.PI / 2 + Math.atan(ROOM.slope);
     shadow.scale.set(size, size, 1);
     shadow.program.uniforms.uAlpha.value = 0.85 * (0.5 + 0.5 * k);
   }
