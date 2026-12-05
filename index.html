@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>Kick Ball</title>
 <style>
+  /* @section CSS */
   html, body {
     margin: 0;
     height: 100%;
@@ -74,6 +75,7 @@
 </style>
 </head>
 <body>
+<!-- @section HTML -->
 <div id="stage"></div>
 <div id="fallback" hidden>
   <div class="box">
@@ -85,6 +87,7 @@
 </div>
 
 <script type="module">
+// @section CONFIG: OGL URL, ROOM, ROOM_BOXES, BALL, ZONE, PHYS, CAMERA, PALETTE
 // Pinned OGL version. Listed as the snippet dependency.
 const OGL_URL = 'https://cdn.jsdelivr.net/npm/ogl@1.0.11/src/index.js';
 
@@ -172,6 +175,7 @@ const PALETTE = [
   '#d8dde0', '#e0b84a',                       // paint white, hazard yellow
 ];
 
+// @section BOOT: WebGL check, fallback, OGL import
 const stage = document.getElementById('stage');
 
 function showFallback(msg) {
@@ -202,6 +206,7 @@ if (!hasWebGL()) {
     });
 }
 
+// @section START: renderer, camera, pixel pipeline, layout, input, main loop
 // ---------------------------------------------------------------------------
 function start(OGL) {
   const { Renderer, Camera, Transform, Geometry, Program, Mesh, RenderTarget, Triangle, Vec3 } = OGL;
@@ -329,6 +334,7 @@ function start(OGL) {
   requestAnimationFrame(frame);
 }
 
+// @section PHYSICS: ball state, kick, reset, step, collisions, spin
 // ---------------------------------------------------------------------------
 // Ball physics: one sphere against the room planes and boxes.
 // ---------------------------------------------------------------------------
@@ -531,6 +537,7 @@ function integrateSpin(b, h) {
   b.q = q.map((c) => c / l);
 }
 
+// @section DEBUG: debug kick keys and HUD (temporary, remove in P3-9)
 // ---------------------------------------------------------------------------
 // Debug kicks (temporary, Phase 2 only). Keys 1-6. Phase 3 removes them.
 // Velocity (m/s) and spin (rad/s). Flight is toward -z.
@@ -558,6 +565,7 @@ function showDebugHud() {
   document.body.appendChild(hud);
 }
 
+// @section BALL-VIEW: ball mesh and blob shadow
 // ---------------------------------------------------------------------------
 // Ball view: panelled sphere and a blob shadow on the floor.
 // ---------------------------------------------------------------------------
@@ -606,6 +614,7 @@ function buildBall(gl, OGL) {
   return { mesh, shadow, update };
 }
 
+// @section ROOM-MESH: room geometry
 // ---------------------------------------------------------------------------
 // Room geometry: one mesh, one shader. Each vertex carries a surface id.
 // ---------------------------------------------------------------------------
@@ -684,6 +693,7 @@ function buildRoom(gl, OGL) {
   return new Mesh(gl, { geometry, program });
 }
 
+// @section SHADERS: room, ball, shadow, post (palette + dither)
 // ---------------------------------------------------------------------------
 // Shaders (GLSL ES 1.0, so they run on WebGL 1 and 2).
 // ---------------------------------------------------------------------------
